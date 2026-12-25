@@ -1,74 +1,87 @@
 # SBOM 驅動的自動化 DevSecOps 管線 — 參考 workflow（對應論文 ch3 §3.3.2／§3.4.4／§3.5／§3.9.3）
 #
-# 設計重點：
-#   1. 簽章端與驗證端分屬兩個 job，SBOM 經 artifact 傳遞，跨越一道信任邊界。
-#   2. 先驗證、後掃描：Grype 只掃描通過簽章驗證的 SBOM。
-#   3. 驗證時鎖定簽章身分（本 workflow 檔＋ref），不接受任意身分（不可用 regexp ".*"）。
-#   4. 驗證端 job 不持有 id-token 權限，無法以本 workflow 身分簽章。
-#   5. Policy Gate 腳本與 EPSS／KEV 凍結快照由驗證端自行從 repository 取得（不經 artifact），
-#      否則能改寫 artifact 的攻擊者也能改寫判準。快照雜湊不符即判 FAIL。
-#   6. 先保存證據、最後才執行判定：Stage 7 上傳稽核資料後，「Enforce decision」才依判定讓 job 失敗。
-#   7. 全自動、無人工核准（2026-09-29）：PASS 與 WARN 均自動執行模擬部署；BLOCK／FAIL／驗證失敗時
-#      驗證端 job 失敗，模擬部署不執行。部署條件只看 Policy Gate 的判定，不看情境代號。
-#   8. 判定只決定「能否部署」；修補追蹤另行處理（enforce 模式）：所有未列入有效例外的漏洞（含 PASS）
+# 2026-12-12 改為單一 job（與教授討論後定案的併段設計）：
+#   1. 管線本體為單一 job（sbom-security，Stage 1–6）；SBOM 在管線內不經 artifact 傳遞，管線內沒有信任邊界，
+#      因此不在管線內驗證簽章（同一 job 自簽自驗沒有意義）。簽章的對象是「交出去之後」的證據。
+#   2. 簽章放在最後（Stage 5）：先掃描、判定（含修補追蹤），再產生「證據清單」evidence-manifest.txt
+#      （SBOM、掃描報告、漏洞資料庫狀態、判定紀錄、閘門腳本與規則、EPSS／KEV 快照的 SHA-256），
+#      只對清單做一次 cosign sign-blob。簽章因此涵蓋「這份 SBOM，以這版資料庫與快照、依這份規則，判定為 X」。
+#   3. BLOCK／FAIL 也要簽：簽章與上傳都在「Enforce decision」之前，且 if: always()。
+#   4. 驗證在管線外，由收到證據的一方執行（verify_evidence.py），鎖定簽章身分（本 workflow 檔＋ref），
+#      不接受任意身分（不可用 regexp ".*"）。情境 G 以本機驗證檢驗竄改能否被發現。
+#   5. SBOM 只加入專案名稱與版本（syft --source-name／--source-version，取自 package.json，在掃描前寫入）；
+#      漏洞結果與判定不寫進 SBOM，另存檔案並由證據清單涵蓋。
+#   6. 全自動、無人工核准：PASS 與 WARN 自動執行模擬部署（獨立 job，代表部署目標環境）；BLOCK／FAIL 時
+#      本 job 失敗，模擬部署不執行。部署條件只看 Policy Gate 的判定，不看情境代號。
+#   7. 判定只決定「能否部署」；修補追蹤另行處理（enforce 模式）：所有未列入有效例外的漏洞（含 PASS）
 #      依 remediation-policy.json 排定修補期限並同步追蹤 Issue（remediation.py）。
-#      誤判或核可接受的風險寫入 .github/security/exceptions.json（須有理由、核可者、到期日），經 PR 審查；
-#      人只處理例外，不介入每次執行。
+#      誤判或核可接受的風險寫入 .github/security/exceptions.json（須有理由、核可者、到期日），經 PR 審查。
 #
-# 計時：GitHub REST API 的步驟時間只精確到秒，所有時間指標在步驟內以毫秒計時（date +%s%N），寫入 metrics-*.json；
-#   無法包在 run 內的 action（checkout、upload／download-artifact）以前後「時間戳記步驟」計時；
+# 權限：本 job 需 contents: read、id-token: write（簽章）、issues: write（修補追蹤）。GitHub OIDC 身分的粒度是
+#   「workflow 檔＋ref」，同一 job 內任何步驟都能取得簽章身分；被入侵的步驟可改寫證據後重新簽章，屬範圍外（論文 §3.4.4）。
+#
+# 計時：GitHub REST API 的步驟時間只精確到秒，所有時間指標在步驟內以毫秒計時（date +%s%N），寫入 metrics.json；
+#   checkout 以前後「時間戳記步驟」計時；上傳證據（upload-artifact）的時間以 REST API 的步驟時間記錄；
 #   Grype 拆成漏洞資料庫下載（t_grype_db_ms）與實際掃描（t_grype_scan_ms）。
 # Syft 只掃描 package-lock.json。Grype 使用預設模式（不可加 --by-cve：Grype 0.111.0 的 --by-cve 會丟掉 NVD 紀錄）。
 #
-# 各 repository 只需修改 env 區的 SCENARIO 與情境判準（EXPECT／TARGET_*）；情境 E 另插入 tamper job（見 scenario-e-tamper-job.yml）。
-# 工具安裝：Syft／Grype 的 install.sh 取自對應版本標籤（非 main）；Cosign 直接下載 release 檔並比對官方 SHA-256。
+# 各 repository 只需修改 env 區的 SCENARIO 與情境判準（EXPECT／TARGET_*）；情境 G 的竄改在管線外進行（tamper_evidence.py）。
+# 工具安裝：Syft、Grype、Cosign 一律直接下載 release 檔並比對官方 SHA-256（不執行 install.sh）；GitHub Actions 一律以 commit SHA 釘選（註解標示對應版本）。
+# 理由：版本標籤可被強制改寫（例：2026-03 Trivy 供應鏈攻擊，trivy-action 77 個標籤中 76 個被改指向惡意程式碼，以 commit SHA 釘選者不受影響；GHSA-69fq-xp46-6x23）。
+
+# 2026-11-09：依 zizmor 1.32.0 掃描結果修正——workflow 層級 permissions: {}（各 job 另行授權）、checkout 不保留憑證（persist-credentials: false）。
 
 name: SBOM-driven DevSecOps pipeline
 
 on:
-  # 情境 repository 只接受手動觸發，於正式實驗凍結工具版本後執行（論文 §3.7.3、§3.9.1、§4.2）
+  # 實驗 repository 只接受手動觸發：依排程表逐次執行，避免 push／cron 觸發的執行混入實驗資料（論文 §3.9.7）
   workflow_dispatch:
-    inputs:
-      tamper_mode:
-        description: 'semantic＝改 lodash 版本；byte＝檔末追加一個位元組'
-        type: choice
-        options: [ semantic, byte ]
-        default: semantic
+
+permissions: {}              # 預設不給任何權限；各 job 自行宣告所需最小權限
 
 env:
-  SCENARIO: 'Scenario E：SBOM 竄改'
+  SCENARIO: 'Scenario G：證據竄改'         # 例：'Scenario A：正常發布'
   # 以下版本為預測試版本；正式實驗前統一更新至當時最新穩定版並凍結（論文 §3.7.3），
-  # COSIGN_SHA256 取自該版 release 的 cosign_checksums.txt（cosign-linux-amd64 一列）
+  # *_SHA256 取自該版 release 的 checksums 檔（Syft／Grype：*_checksums.txt 的 linux_amd64.tar.gz 一列；Cosign：cosign_checksums.txt 的 cosign-linux-amd64 一列）
   SYFT_VERSION: v1.42.4
+  SYFT_SHA256: 590650c2743b83f327d1bf9bec64f6f83b7fec504187bb84f500c862bf8f2a0f
   GRYPE_VERSION: v0.111.0
+  GRYPE_SHA256: 18ed2048d7a233566b681121d4632364f5f25d72cca86acc4c7ac57210d78a87
   COSIGN_VERSION: v3.0.6
   COSIGN_SHA256: c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74
-  GATE_MODE: enforce          # enforce：BLOCK／FAIL 時中止、控制模擬部署並同步修補追蹤；record：只記錄（受控執行用）
-  EPSS_THRESHOLD: '0.1'
-  CVSS_CRITICAL: '9.0'
+  GATE_MODE: enforce          # enforce：BLOCK／FAIL 時中止、控制模擬部署並同步修補追蹤；record：只記錄（規模測試用）
+  EPSS_THRESHOLD: '0.088'
+  CVSS_THRESHOLD: '7.0'       # KEV、CVSS ≥ 7.0、EPSS ≥ 0.088 任一成立即 BLOCK（演算法 3.1，2026-10-25）
+  CVSS_MEDIUM: '4.0'          # 未被阻擋且 4.0 ≤ CVSS < 7.0（Medium）→ WARN；Low 以下 → PASS
   # 情境判準（§3.9.1；只供紀錄，不影響判定）。實驗專案留空。
-  EXPECT: ''                  # PASS／WARN／BLOCK
-  TARGET_CVE: ''              # 例：CVE-2019-10744
-  TARGET_REASON: ''           # 例：CVSS_EPSS_LOW、CVSS+EPSS、KEV
-  TARGET_PACKAGE: ''          # 例：lodash@4.17.4
+  EXPECT: 'BLOCK'                  # PASS／WARN／BLOCK
+  TARGET_CVE: ''              # 例：CVE-2022-25883（無 CVE 者填 GHSA 編號）
+  TARGET_REASON: ''           # 例：KEV、CVSS、EPSS、MEDIUM、BELOW_THRESHOLD
+  TARGET_PACKAGE: ''          # 例：semver@7.5.1
 
 jobs:
-  # ── 簽章端（Producer）：Stage 1–3 ──────────────────────────────────
-  build-and-sign:
+  # ── 管線本體：Stage 1–6（單一 job） ──────────────────────────────────
+  sbom-security:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write          # 只有簽章端能取得本 workflow 的 OIDC 身分
+      id-token: write          # Stage 5 以本 workflow 的 OIDC 身分簽署證據清單
+      issues: write            # 修補追蹤 Issue（enforce 模式）
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+      gate_mode: ${{ env.GATE_MODE }}
     steps:
       # Stage 1　環境初始化（計時方式與 baseline.yml 相同）
       - name: Mark before checkout
         run: echo "t_checkout_start=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Mark after checkout
         run: echo "t_checkout_end=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20'
       - name: Install dependencies
@@ -78,155 +91,32 @@ jobs:
           END=$(date +%s%N)
           echo "t_npm_ci_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
 
-      # Stage 2　SBOM 生成（只掃描 lockfile）
+      # Stage 2　SBOM 生成（只掃描 lockfile；專案名稱與版本取自 package.json，寫入 CycloneDX metadata.component）
       - name: Install Syft
         run: |
           START=$(date +%s%N)
-          curl -sSfL "https://raw.githubusercontent.com/anchore/syft/${SYFT_VERSION}/install.sh" | sh -s -- -b /usr/local/bin "$SYFT_VERSION"
+          curl -sSfL "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" -o /tmp/syft.tar.gz
+          echo "${SYFT_SHA256}  /tmp/syft.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft
           END=$(date +%s%N)
           echo "t_syft_install_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
       - name: Generate SBOM
         run: |
           START=$(date +%s%N)
-          syft scan file:package-lock.json -o cyclonedx-json=sbom.cdx.json
+          NAME=$(node -p "require('./package.json').name || ''")
+          VERSION=$(node -p "require('./package.json').version || ''")
+          syft scan file:package-lock.json --source-name "$NAME" --source-version "$VERSION" \
+            -o cyclonedx-json=sbom.cdx.json
           END=$(date +%s%N)
           echo "t_syft_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
 
-      # Stage 3　SBOM 簽章
-      - name: Install Cosign (release binary + SHA-256)
-        run: |
-          START=$(date +%s%N)
-          curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" -o /tmp/cosign
-          echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
-          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-          END=$(date +%s%N)
-          echo "t_cosign_install_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
-      - name: Sign SBOM
-        run: |
-          START=$(date +%s%N)
-          cosign sign-blob --yes sbom.cdx.json --bundle sbom.bundle
-          END=$(date +%s%N)
-          echo "t_cosign_sign_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
-      - name: Write producer metrics
-        run: |
-          python3 - <<'EOF'
-          import json, os
-          m = dict(l.strip().split('=', 1) for l in open(os.path.join(os.environ['RUNNER_TEMP'], 'marks.env')) if '=' in l)
-          d = json.load(open('sbom.cdx.json'))
-          out = {k: int(v) for k, v in m.items() if k.endswith('_ms')}
-          out['checkout_ms'] = (int(m['t_checkout_end']) - int(m['t_checkout_start'])) // 1_000_000
-          out['components'] = len([c for c in d.get('components', []) if c.get('type') == 'library'])
-          out['image_os'], out['image_version'] = os.environ.get('ImageOS'), os.environ.get('ImageVersion')
-          json.dump(out, open('metrics-producer.json', 'w'), indent=2)
-          print(out)
-          EOF
-
-      # 跨越信任邊界：SBOM 與簽章束經 artifact 傳給驗證端（上傳前的時間戳記一併傳遞，用於計算跨 job 成本）
-      - name: Mark before upload
-        run: date +%s%N > upload_start.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sbom-signed
-          path: |
-            sbom.cdx.json
-            sbom.bundle
-            metrics-producer.json
-            upload_start.txt
-
-  tamper:
-    needs: [ build-and-sign ]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read           # 無 id-token：無法以本 workflow 身分重新簽章
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: sbom-signed
-      - name: Tamper SBOM (simulated attack)
-        env:
-          TAMPER_MODE: ${{ inputs.tamper_mode || 'semantic' }}
-        run: |
-          python3 - <<'EOF'
-          import json, os
-          p, mode = 'sbom.cdx.json', os.environ['TAMPER_MODE']
-          if mode == 'byte':
-              open(p, 'ab').write(b' ')
-              print('tamper_mode=byte: appended one space byte')
-          else:
-              sbom = json.load(open(p, encoding='utf-8'))
-              n = 0
-              for c in sbom.get('components', []):
-                  if c.get('name') == 'lodash' and c.get('version') == '4.17.4':
-                      c['version'] = '4.18.1'; n += 1
-                      # Grype 以 purl 比對套件，只改 version 不足以規避掃描，攻擊者會連 purl 一併改寫
-                      if 'purl' in c:
-                          c['purl'] = c['purl'].replace('@4.17.4', '@4.18.1')
-              json.dump(sbom, open(p, 'w', encoding='utf-8'), indent=2)
-              print(f'tamper_mode=semantic: tampered components: {n}')
-              assert n > 0, 'lodash@4.17.4 not found; scenario E precondition failed'
-          print(mode, file=open('tamper-mode.txt', 'w'))
-          EOF
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sbom-signed
-          overwrite: true      # 以竄改後的 SBOM 取代原 artifact（簽章束維持原樣）
-          path: |
-            sbom.cdx.json
-            sbom.bundle
-            metrics-producer.json
-            upload_start.txt
-            tamper-mode.txt
-
-  # ── 驗證端（Consumer）：Stage 4–7 ──────────────────────────────────
-  # 情境 E 的 repository 在此 job 前插入 tamper job，並將 needs 改為 [ tamper ]
-  verify-scan-gate:
-    needs: [ tamper ]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read           # 不給 id-token：驗證端無法以本 workflow 身分重新簽章
-      issues: write            # 修補追蹤 Issue（enforce 模式）
-    outputs:
-      decision: ${{ steps.gate.outputs.decision }}
-      gate_mode: ${{ env.GATE_MODE }}
-    steps:
-      - name: Mark before download
-        run: echo "t_download_start=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
-      - uses: actions/download-artifact@v4
-        with:
-          name: sbom-signed
-      - name: Mark after download
-        run: echo "t_download_end=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
-
-      # Stage 4　SBOM 完整性驗證（鎖定簽章身分）
-      - name: Install Cosign (release binary + SHA-256)
-        run: |
-          START=$(date +%s%N)
-          curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" -o /tmp/cosign
-          echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
-          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-          END=$(date +%s%N)
-          echo "t_cosign_install2_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
-      - name: Verify SBOM integrity
-        id: verify
-        run: |
-          START=$(date +%s%N)
-          set +e
-          cosign verify-blob sbom.cdx.json \
-            --bundle sbom.bundle \
-            --certificate-identity "https://github.com/${{ github.workflow_ref }}" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" 2>&1 | tee verify.log
-          STATUS=${PIPESTATUS[0]}
-          set -e
-          END=$(date +%s%N)
-          echo "$STATUS" > verify-exit.txt
-          echo "t_cosign_verify_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
-          exit "$STATUS"
-
-      # Stage 5　漏洞掃描（只掃描已驗證的 SBOM；資料庫下載與掃描分開計時）
+      # Stage 3　漏洞掃描（資料庫下載與掃描分開計時）
       - name: Install Grype
         run: |
           START=$(date +%s%N)
-          curl -sSfL "https://raw.githubusercontent.com/anchore/grype/${GRYPE_VERSION}/install.sh" | sh -s -- -b /usr/local/bin "$GRYPE_VERSION"
+          curl -sSfL "https://github.com/anchore/grype/releases/download/${GRYPE_VERSION}/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz" -o /tmp/grype.tar.gz
+          echo "${GRYPE_SHA256}  /tmp/grype.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/grype.tar.gz -C /usr/local/bin grype
           END=$(date +%s%N)
           echo "t_grype_install_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
       - name: Update Grype DB
@@ -246,20 +136,7 @@ jobs:
           END=$(date +%s%N)
           echo "t_grype_scan_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
 
-      # Stage 6　Policy Gate（演算法 3.1）：判定腳本與凍結快照取自 repository，不取自 artifact
-      - name: Mark before gate checkout
-        run: echo "t_gate_checkout_start=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
-      - name: Checkout Policy Gate and frozen feeds
-        uses: actions/checkout@v4
-        with:
-          path: trusted
-          sparse-checkout: |
-            .github/scripts
-            .github/security
-            feeds
-          sparse-checkout-cone-mode: false
-      - name: Mark after gate checkout
-        run: echo "t_gate_checkout_end=$(date +%s%N)" >> "$RUNNER_TEMP/marks.env"
+      # Stage 4　Policy Gate（演算法 3.1）＋修補追蹤；判定腳本、規則與凍結快照取自本 repository（Stage 1 的 checkout）
       - name: Policy Gate
         id: gate
         run: |
@@ -269,84 +146,110 @@ jobs:
           [ -n "$TARGET_CVE" ] && ARGS+=(--target-cve "$TARGET_CVE")
           [ -n "$TARGET_REASON" ] && ARGS+=(--target-reason "$TARGET_REASON")
           [ -n "$TARGET_PACKAGE" ] && ARGS+=(--target-package "$TARGET_PACKAGE")
-          DECISION=$(python3 trusted/.github/scripts/policy_gate.py grype-results.json \
-            --epss trusted/feeds/epss.csv.gz --kev trusted/feeds/kev.json --sums trusted/feeds/SHA256SUMS \
-            --exceptions trusted/.github/security/exceptions.json \
+          DECISION=$(python3 .github/scripts/policy_gate.py grype-results.json \
+            --epss feeds/epss.csv.gz --kev feeds/kev.json --sums feeds/SHA256SUMS \
+            --exceptions .github/security/exceptions.json \
             --out decision.json "${ARGS[@]}")
           END=$(date +%s%N)
           echo "t_policy_gate_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
           echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
           echo "Policy Gate: $DECISION"
-          # 本步驟不因判定結果失敗：先完成 Stage 7 的證據保存，再由最後的 Enforce decision 執行判定
-
-      # Stage 7a　修補追蹤（只在 enforce 模式；不計入受控執行的時間）
+          # 本步驟不因判定結果失敗：先完成簽章與證據保存，再由最後的 Enforce decision 執行判定
       - name: Remediation tracking
         if: env.GATE_MODE == 'enforce' && contains(fromJSON('["PASS","WARN","BLOCK"]'), steps.gate.outputs.decision)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 trusted/.github/scripts/remediation.py decision.json \
-            --policy trusted/.github/security/remediation-policy.json --out remediation-plan.json \
+          python3 .github/scripts/remediation.py decision.json \
+            --policy .github/security/remediation-policy.json --out remediation-plan.json \
             ${TARGET_PACKAGE:+--target-package "$TARGET_PACKAGE"} --create-issues
-      - name: Write consumer metrics
+
+      # Stage 5　證據簽章（放在最後；BLOCK／FAIL 也簽）
+      - name: Install Cosign (release binary + SHA-256)
+        if: always()
+        run: |
+          START=$(date +%s%N)
+          curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" -o /tmp/cosign
+          echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+          END=$(date +%s%N)
+          echo "t_cosign_install_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
+      - name: Sign evidence manifest
+        id: sign
+        if: always()
+        run: |
+          START=$(date +%s%N)
+          # 證據清單：sha256sum 格式，一行一檔；只列實際存在的檔案（FAIL 時可能缺掃描報告）
+          FILES=(sbom.cdx.json grype-results.json grype-db-status.txt decision.json scenario-check.json remediation-plan.json
+                 .github/scripts/policy_gate.py .github/scripts/remediation.py
+                 .github/security/exceptions.json .github/security/remediation-policy.json
+                 feeds/epss.csv.gz feeds/kev.json feeds/SHA256SUMS)
+          : > evidence-manifest.txt
+          for f in "${FILES[@]}"; do if [ -f "$f" ]; then sha256sum "$f" >> evidence-manifest.txt; fi; done
+          cat evidence-manifest.txt
+          cosign sign-blob --yes evidence-manifest.txt --bundle evidence.bundle
+          END=$(date +%s%N)
+          echo "t_cosign_sign_ms=$(( (END-START)/1000000 ))" >> "$RUNNER_TEMP/marks.env"
+
+      # Stage 6　結果彙整與發布（BLOCK、FAIL 時仍執行，且在執行判定之前完成）
+      - name: Write metrics
         if: always()
         run: |
           python3 - <<'EOF'
           import json, os
           marks = dict(l.strip().split('=', 1) for l in open(os.path.join(os.environ['RUNNER_TEMP'], 'marks.env')) if '=' in l)
           out = {k: int(v) for k, v in marks.items() if k.endswith('_ms')}
-          ms = lambda a, b: (int(marks[b]) - int(marks[a])) // 1_000_000 if a in marks and b in marks else None
-          out['download_ms'] = ms('t_download_start', 't_download_end')
-          out['gate_checkout_ms'] = ms('t_gate_checkout_start', 't_gate_checkout_end')
+          out['checkout_ms'] = (int(marks['t_checkout_end']) - int(marks['t_checkout_start'])) // 1_000_000
           try:
-              # 上傳前到下載完成：含上傳、驗證端 job 等待與啟動、下載（跨 job 成本 T_xjob）
-              out['xjob_ms'] = (int(marks['t_download_end']) - int(open('upload_start.txt').read().strip())) // 1_000_000
+              s = json.load(open('sbom.cdx.json', encoding='utf-8'))
+              out['components'] = len([c for c in s.get('components', []) if c.get('type') == 'library'])
+              mc = (s.get('metadata') or {}).get('component') or {}
+              out['sbom_subject'] = f"{mc.get('name')}@{mc.get('version')}"
           except Exception:
-              out['xjob_ms'] = None
+              out['components'] = None
           try:
               d = json.load(open('decision.json', encoding='utf-8'))
           except Exception:
               d = {'decision': None}
+          try:
+              out['evidence_files'] = sum(1 for l in open('evidence-manifest.txt') if l.strip())
+          except Exception:
+              out['evidence_files'] = None
           out.update({'policy_gate': d.get('decision'), 'gate_mode': os.environ['GATE_MODE'],
                       'strategies': d.get('strategies'), 'total': d.get('total'),
                       'block': len(d.get('block_ids') or []), 'warn': len(d.get('warn_ids') or []), 'kev': len(d.get('kev_ids') or []),
                       'block_ids': d.get('block_ids'), 'warn_ids': d.get('warn_ids'), 'kev_ids': d.get('kev_ids'),
-                      'data_gaps': d.get('data_gaps'), 'fail_reason': d.get('reason'),
+                      'data_gaps': d.get('data_gaps'), 'fix': d.get('fix'), 'fail_reason': d.get('reason'),
                       'image_os': os.environ.get('ImageOS'), 'image_version': os.environ.get('ImageVersion')})
-          json.dump(out, open('metrics-consumer.json', 'w'), indent=2, ensure_ascii=False)
+          json.dump(out, open('metrics.json', 'w'), indent=2, ensure_ascii=False)
           print(out)
           EOF
-          sha256sum sbom.cdx.json sbom.bundle grype-results.json trusted/feeds/* trusted/.github/security/* 2>/dev/null > inputs-sha256.txt || true
-
-      # Stage 7　結果彙整與發布（驗證失敗或 BLOCK 時仍執行，保留稽核紀錄）
       - name: Write Step Summary
         if: always()
         env:
-          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_OUTCOME: ${{ steps.sign.outcome }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json, os
           def load(p):
               try: return json.load(open(p, encoding='utf-8'))
               except Exception: return {}
-          p, c, k = load('metrics-producer.json'), load('metrics-consumer.json'), load('scenario-check.json')
-          rp = load('remediation-plan.json')
+          c, k, rp = load('metrics.json'), load('scenario-check.json'), load('remediation-plan.json')
           mark = {'success': '✅', 'failure': '❌', 'skipped': '⏭️ skipped'}
           o = lambda x: mark.get(os.environ.get(x, ''), os.environ.get(x, ''))
           print(f"## SBOM 驅動的自動化安全管線 — {os.environ['SCENARIO']}")
           print('| Stage | 結果 |')
           print('|---|---|')
-          print(f"| Stage 2 SBOM 生成 | {p.get('components','—')} 個元件（{p.get('t_syft_ms','—')} ms） |")
-          print(f"| Stage 3 Cosign 簽章 | {p.get('t_cosign_sign_ms','—')} ms |")
-          print(f"| Stage 4 SBOM 完整性驗證 | {o('VERIFY_OUTCOME')} |")
-          print(f"| Stage 5 漏洞掃描 | {o('SCAN_OUTCOME')}；{c.get('total','—')} 筆（DB {c.get('t_grype_db_ms','—')} ms＋掃描 {c.get('t_grype_scan_ms','—')} ms） |")
+          print(f"| Stage 2 SBOM 生成 | {c.get('sbom_subject','—')}：{c.get('components','—')} 個元件（{c.get('t_syft_ms','—')} ms） |")
+          print(f"| Stage 3 漏洞掃描 | {o('SCAN_OUTCOME')}；{c.get('total','—')} 筆（DB {c.get('t_grype_db_ms','—')} ms＋掃描 {c.get('t_grype_scan_ms','—')} ms） |")
           print(f"| KEV 命中 | {c.get('kev','—')} {', '.join(c.get('kev_ids') or [])} |")
           print(f"| 資料缺值 | {c.get('data_gaps','—')} |")
-          print(f"| **Stage 6 Policy Gate** | **{c.get('policy_gate','—')}**（BLOCK {c.get('block','—')}、WARN {c.get('warn','—')}；模式 {os.environ['GATE_MODE']}） |")
+          print(f"| BLOCK 中尚無修補版本 | {len((c.get('fix') or {}).get('block_without_fix') or [])} {', '.join((c.get('fix') or {}).get('block_without_fix') or [])} |")
+          print(f"| **Stage 4 Policy Gate** | **{c.get('policy_gate','—')}**（BLOCK {c.get('block','—')}、WARN {c.get('warn','—')}；模式 {os.environ['GATE_MODE']}） |")
           if c.get('strategies'):
               s = c['strategies']
-              print(f"| 三策略（管線層級） | 純 CVSS {s.get('s1')}／雙因子 {s.get('s2')}／三因子 {s.get('s3')} |")
+              print(f"| 三策略（管線層級） | CVSS ≥ 7 {s.get('s1')}／再加 EPSS {s.get('s2')}／再加 KEV {s.get('s3')} |")
           if rp:
               iss = rp.get('issues') or {}
               print(f"| 修補追蹤 | {rp.get('packages')} 個套件版本、{rp.get('vulns')} 筆漏洞 {rp.get('by_tier')}；"
@@ -354,57 +257,62 @@ jobs:
                     + (f"；目標套件已追蹤 {'✅' if rp.get('target_tracked') else '❌'}" if 'target_tracked' in rp else '') + ' |')
           if rp.get('excepted_ids'):
               print(f"| 有效例外（不參與判定） | {', '.join(rp['excepted_ids'])} |")
+          print(f"| Stage 5 證據簽章 | {o('SIGN_OUTCOME')}；證據清單 {c.get('evidence_files','—')} 個檔案（{c.get('t_cosign_sign_ms','—')} ms） |")
           if c.get('fail_reason'):
               print(f"| FAIL 原因 | {c['fail_reason']} |")
           if k:
               print(f"| 情境判準 | {'✅ 符合' if k.get('ok') else '❌ 不符'}：{json.dumps(k.get('checks'), ensure_ascii=False)} |")
           EOF
-      - name: Upload results
+      - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pipeline-results
           if-no-files-found: ignore
           path: |
+            evidence-manifest.txt
+            evidence.bundle
             sbom.cdx.json
-            sbom.bundle
-            verify.log
-            verify-exit.txt
             grype-results.json
             grype-db-status.txt
             decision.json
             scenario-check.json
             remediation-plan.json
-            inputs-sha256.txt
-            metrics-producer.json
-            metrics-consumer.json
+            .github/scripts/policy_gate.py
+            .github/scripts/remediation.py
+            .github/security/exceptions.json
+            .github/security/remediation-policy.json
+            feeds/epss.csv.gz
+            feeds/kev.json
+            feeds/SHA256SUMS
+            metrics.json
 
-      # 證據已保存後才執行判定
+      # 證據已簽章並保存後才執行判定
       - name: Enforce decision
         if: always()
         env:
-          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
+          SIGN_OUTCOME: ${{ steps.sign.outcome }}
           DECISION: ${{ steps.gate.outputs.decision }}
         run: |
-          echo "verify=$VERIFY_OUTCOME gate=$GATE_OUTCOME decision=${DECISION:-none} mode=$GATE_MODE"
-          # 任何模式：驗證失敗、判定步驟未完成或輸入異常（FAIL）都使 job 失敗
-          { [ "$VERIFY_OUTCOME" = success ] && [ "$GATE_OUTCOME" = success ]; } || exit 1
+          echo "gate=$GATE_OUTCOME sign=$SIGN_OUTCOME decision=${DECISION:-none} mode=$GATE_MODE"
+          # 任何模式：判定步驟未完成、證據簽章失敗或輸入異常（FAIL）都使 job 失敗
+          { [ "$GATE_OUTCOME" = success ] && [ "$SIGN_OUTCOME" = success ]; } || exit 1
           case "$DECISION" in PASS|WARN|BLOCK) ;; *) exit 1;; esac
           # enforce 模式：BLOCK 中止（record 模式只記錄）
           if [ "$GATE_MODE" = enforce ] && [ "$DECISION" = BLOCK ]; then exit 1; fi
 
-  # ── 模擬部署（隔離，不涉及任何實際環境；只在 enforce 模式執行；PASS 與 WARN 均自動執行，無人工核准） ──
+  # ── 模擬部署（獨立 job，代表部署目標環境；不涉及任何實際環境；只在 enforce 模式執行；PASS 與 WARN 均自動執行，無人工核准） ──
   deploy-simulate:
-    needs: [ verify-scan-gate ]
-    if: needs.verify-scan-gate.outputs.gate_mode == 'enforce' && contains(fromJSON('["PASS","WARN"]'), needs.verify-scan-gate.outputs.decision)
+    needs: [ sbom-security ]
+    if: needs.sbom-security.outputs.gate_mode == 'enforce' && contains(fromJSON('["PASS","WARN"]'), needs.sbom-security.outputs.decision)
     runs-on: ubuntu-latest
     permissions: {}
     env:
-      DECISION: ${{ needs.verify-scan-gate.outputs.decision }}
+      DECISION: ${{ needs.sbom-security.outputs.decision }}
     steps:
       - run: printf 'run_id=%s\npolicy=%s\napproval=not-required\nremediation=tracked-in-issues\nsimulated=true\n' "$GITHUB_RUN_ID" "$DECISION" > simulation.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simulation-deploy
           path: simulation.txt

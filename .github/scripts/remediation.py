@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""修補追蹤（Stage 7 自動回饋）— 對應論文 ch3 §3.5.3（2026-09-29 新增）
+"""修補追蹤（Stage 4 自動回饋）— 對應論文 ch3 §3.5.3（2026-09-29 新增）
 
 Policy Gate 只決定「這次建置能不能部署」；本腳本負責「哪些漏洞要修、多久內修完」。
 所有未列入有效例外的漏洞（含判定為 PASS 者）一律列入修補追蹤，不因放行而消失。
@@ -63,13 +63,16 @@ def build_plan(decision, policy, as_of, target_package=None):
         g = groups.setdefault(key, {'package': key, 'vulns': []})
         g['vulns'].append({'id': f.get('cve') or f['reported_id'], 'reported_id': f['reported_id'],
                            'tier': tier(f, policy), 'cvss': f.get('cvss'), 'epss': f.get('epss'),
-                           'kev': f.get('kev'), 'gate': f.get('decision')})
+                           'kev': f.get('kev'), 'gate': f.get('decision'),
+                           'fix_state': f.get('fix_state', 'unknown'), 'fix_versions': f.get('fix_versions') or []})
     items = []
     for g in groups.values():
         worst = min((v['tier'] for v in g['vulns']), key=SEV_ORDER.index)
         g['tier'] = worst
         g['due'] = (as_of + timedelta(days=policy['days'][worst])).isoformat()
         g['blocks_deploy'] = any(v['gate'] == 'BLOCK' for v in g['vulns'])
+        # 尚無修補版本者無法以升級解決（2026-11-09 新增，只記錄）
+        g['no_fix'] = [v['id'] for v in g['vulns'] if v['fix_state'] != 'fixed']
         g['vulns'].sort(key=lambda v: SEV_ORDER.index(v['tier']))
         items.append(g)
     items.sort(key=lambda g: (g['due'], SEV_ORDER.index(g['tier']), g['package']))
@@ -77,6 +80,7 @@ def build_plan(decision, policy, as_of, target_package=None):
             'policy_days': policy['days'], 'packages': len(items),
             'vulns': sum(len(g['vulns']) for g in items),
             'by_tier': {t: sum(g['tier'] == t for g in items) for t in SEV_ORDER},
+            'packages_with_no_fix': sum(bool(g['no_fix']) for g in items),
             'excepted_ids': decision.get('excepted_ids', []), 'items': items}
     if target_package:
         plan['target_package'] = target_package
@@ -93,13 +97,18 @@ def api(method, url, token, body=None):
 
 
 def issue_body(g, run_url):
+    def fix(v):
+        return ', '.join(v['fix_versions']) if v['fix_versions'] else f"尚無（{v['fix_state']}）"
     rows = '\n'.join(f"| {v['id']} | {v['tier']} | {v['cvss'] if v['cvss'] is not None else '—'} | "
-                     f"{v['epss'] if v['epss'] is not None else '—'} | {'是' if v['kev'] else '否'} | {v['gate']} |"
+                     f"{v['epss'] if v['epss'] is not None else '—'} | {'是' if v['kev'] else '否'} | {v['gate']} | {fix(v)} |"
                      for v in g['vulns'])
+    note = (f"**注意**：{', '.join(g['no_fix'])} 尚無修補版本，無法以升級解決，請評估移除套件、改用替代方案，"
+            "或經核可後列入例外。\n\n") if g['no_fix'] else ''
     return (f"由 SBOM 驅動安全管線自動建立。\n\n"
             f"- 套件：`{g['package']}`\n- 修補等級：**{g['tier']}**\n- 修補期限：**{g['due']}**\n"
             f"- 本次建置是否因此被阻擋：{'是' if g['blocks_deploy'] else '否'}\n- 來源執行：{run_url}\n\n"
-            f"| 漏洞 | 等級 | CVSS | EPSS | KEV | Policy Gate |\n|---|---|---|---|---|---|\n{rows}\n\n"
+            f"| 漏洞 | 等級 | CVSS | EPSS | KEV | Policy Gate | 修補版本 |\n|---|---|---|---|---|---|---|\n{rows}\n\n"
+            + note +
             "若確認為誤判或經核可接受風險，請於 `.github/security/exceptions.json` 新增例外（須含理由、核可者與到期日），"
             "勿直接關閉本 Issue；升級套件後，下次掃描不再出現此套件版本時會自動關閉。")
 

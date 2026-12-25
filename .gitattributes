@@ -1,0 +1,2 @@
+# EPSS／KEV 快照以 SHA-256 核對，禁止 Git 轉換換行
+feeds/* -text

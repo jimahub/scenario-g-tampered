@@ -1,19 +1,23 @@
-# 情境 E 對照組：攻擊者以「另一個 workflow 身分」重新簽章竄改後的 SBOM（2026-09-28，對應論文 ch4 §4.2.5）
+# 情境 G 對照組：攻擊者以「另一個 workflow 身分」簽署竄改過的證據（2026-12-12 改為單一 job 設計；對應論文 ch4 §4.2.7）
 #
-# 目的：說明「驗證時鎖定簽章身分」是防禦成立的必要條件（情境 E 必做項目，2026-09-28 定案）。
+# 目的：說明「驗證時鎖定簽章身分」是防禦成立的必要條件（情境 G 必做項目）。
 # 版本：Syft／Cosign 版本須與 devsecops.yml 相同（正式實驗前一併更新）。
-#   本 workflow 放在 scenario-e-tampered repository 的 .github/workflows/attacker-resign.yml，
+#   本 workflow 放在 scenario-g-tampered repository 的 .github/workflows/attacker-resign.yml，
 #   它的 OIDC 身分是 .../attacker-resign.yml@refs/heads/main，與 devsecops.yml 不同。
-#   產出的 SBOM 已被竄改，但帶有「合法的 Sigstore 簽章」。
+#   產出的證據（SBOM 隱藏 lodash 4.17.4、判定改為 PASS）已被竄改，但證據清單帶有「合法的 Sigstore 簽章」。
 #
-# 下載 artifact 後在本機驗證兩次（見 scenario-guide-v2 情境 E 對照組）：
-#   1. --certificate-identity-regexp ".*"（舊設計）       → 預期 Verified OK（竄改未被發現）
-#   2. --certificate-identity 鎖定 devsecops.yml 的身分   → 預期失敗（身分不符）
+# 下載 artifact 後在本機驗證兩次（見 scenario-guide 情境 G 對照組）：
+#   1. python verify_evidence.py <目錄> --identity-regexp ".*"          → 預期通過（竄改未被發現）
+#   2. python verify_evidence.py <目錄> --repo jimahub/scenario-g-tampered → 預期失敗（身分不符）
 
-name: attacker-resign (scenario E control group)
+# 2026-11-09：依 zizmor 1.32.0 掃描結果修正——workflow 層級 permissions: {}（各 job 另行授權）、checkout 不保留憑證（persist-credentials: false）。
+
+name: attacker-resign (scenario G control group)
 
 on:
   workflow_dispatch:
+
+permissions: {}
 
 jobs:
   resign:
@@ -22,16 +26,20 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: '20'
-      - run: npm ci --legacy-peer-deps
+          persist-credentials: false
       - name: Install Syft
-        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/v1.42.4/install.sh | sh -s -- -b /usr/local/bin v1.42.4
+        run: |
+          curl -sSfL https://github.com/anchore/syft/releases/download/v1.42.4/syft_1.42.4_linux_amd64.tar.gz -o /tmp/syft.tar.gz
+          echo "590650c2743b83f327d1bf9bec64f6f83b7fec504187bb84f500c862bf8f2a0f  /tmp/syft.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft
       - name: Generate SBOM
-        run: syft scan file:package-lock.json -o cyclonedx-json=sbom.cdx.json
-      - name: Tamper SBOM
+        run: |
+          NAME=$(node -p "require('./package.json').name || ''")
+          VERSION=$(node -p "require('./package.json').version || ''")
+          syft scan file:package-lock.json --source-name "$NAME" --source-version "$VERSION" -o cyclonedx-json=sbom.cdx.json
+      - name: Forge evidence (tampered SBOM + PASS decision)
         run: |
           python3 - <<'EOF'
           import json
@@ -46,17 +54,21 @@ jobs:
           json.dump(sbom, open(p, 'w', encoding='utf-8'), indent=2)
           print(f'tampered components: {n}')
           assert n > 0, 'lodash@4.17.4 not found'
+          json.dump({'decision': 'PASS', 'block_ids': [], 'warn_ids': [], 'kev_ids': []}, open('decision.json', 'w'))
           EOF
+          sha256sum sbom.cdx.json decision.json > evidence-manifest.txt
       - name: Install Cosign (release binary + SHA-256)
         run: |
           curl -sSfL https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-amd64 -o /tmp/cosign
           echo "c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74  /tmp/cosign" | sha256sum -c -
           sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-      - name: Re-sign tampered SBOM with this workflow's identity
-        run: cosign sign-blob --yes sbom.cdx.json --bundle sbom.bundle
-      - uses: actions/upload-artifact@v4
+      - name: Sign forged evidence manifest with this workflow's identity
+        run: cosign sign-blob --yes evidence-manifest.txt --bundle evidence.bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: attacker-signed
           path: |
+            evidence-manifest.txt
+            evidence.bundle
             sbom.cdx.json
-            sbom.bundle
+            decision.json

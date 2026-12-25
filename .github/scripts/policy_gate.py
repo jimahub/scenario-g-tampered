@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Policy Gate（演算法 3.1）— 對應論文 ch3 §3.5、§3.7.3、§3.9.1（2026-09-29 修訂版：新增例外清單）
+"""Policy Gate（演算法 3.1）— 對應論文 ch3 §3.5、§3.7.3、§3.9.1（2026-09-29 修訂版：新增例外清單；
+2026-10-25 修訂版：改為 KEV、CVSS ≥ 7.0、EPSS ≥ 0.088 任一成立即 BLOCK）
 
-放在各實驗 repository 的 .github/scripts/policy_gate.py，由 devsecops.yml 的 Stage 6 呼叫；
+放在各實驗 repository 的 .github/scripts/policy_gate.py，由 devsecops.yml 的 Stage 4 呼叫；
 也可在本機對保存的 grype-results.json 重跑（RQ4 的閾值與 CVSS 來源敏感度分析）。
 
 輸入
@@ -16,22 +17,27 @@
                        過期者自動失效（照常判定）；檔案存在但格式錯誤判 FAIL。
                        例外清單取自 repository（受版本控制與審查），不取自 artifact。
 
-判定（每筆漏洞，依序）
-  KEV 命中                              → BLOCK（路徑①）
-  CVSS 缺值                             → WARN（無法判斷嚴重度，不靜默放行）
-  CVSS ≥ 9.0 且 EPSS 缺值               → WARN（無法確認利用機率低，不靜默放行）
-  CVSS ≥ 9.0 且 EPSS ≥ 閾值             → BLOCK（路徑②）
-  CVSS ≥ 9.0                            → WARN（路徑③）
-  其他                                  → PASS（路徑④）
+判定（每筆漏洞，依序；任一 BLOCK 條件成立即 BLOCK）
+  KEV 命中                              → BLOCK（已遭利用）
+  CVSS ≥ 7.0                            → BLOCK（High 以上）
+  EPSS ≥ 閾值（0.088）                  → BLOCK（可能遭利用）
+  4.0 ≤ CVSS < 7.0                      → WARN（Medium：允許部署，提醒修補）
+  其他                                  → PASS（Low 以下，未達門檻）
+缺值（2026-10-25 起）：缺值不參與判定——EPSS 缺值視為未達 EPSS 條件；沒有 CVSS v3.1 分數視為未達
+  CVSS 條件（不以其他版本或 Grype 嚴重度代替）。KEV 與 EPSS 條件照常檢查；都不成立者 PASS（原因 CVSS_MISSING）。
 整份報告取最嚴重者（BLOCK > WARN > PASS）。
 WARN 與 PASS 均允許部署；判定只決定「能否部署」，所有漏洞（含 PASS）另由 remediation.py 依嚴重度排定修補期限。
 
-缺值原則：個別漏洞的資料缺值不得靜默放行（舊版把缺值當 0 分，屬 fail-open），
-也不讓整條管線因個別缺值而無法運作（全擋會使真實專案每次都失敗）；
+缺值原則：缺值不參與判定，也不讓整條管線因個別缺值而無法運作（全擋會使真實專案每次都失敗）；
+缺值筆數另記於 data_gaps，供論文報告。
 只有系統層級的輸入異常（掃描報告缺失或格式錯誤、快照缺失或雜湊不符）才判 FAIL。
 
-CVSS 來源：NVD 紀錄的 Primary v3.x → NVD 紀錄任一 v3.x → GHSA 紀錄 v3.x → 任一版本 → 缺值。
-另記錄 GHSA 的 v3.x 分數（cvss_ghsa），供 CVSS 來源敏感度分析（表 4.13g）。
+修補版本（2026-11-09 新增，不參與判定）：每筆記錄 Grype 的 fix.state（fixed／not-fixed／wont-fix／unknown）與
+fix.versions；另彙總 BLOCK 中尚無修補版本者（fix.block_without_fix），這類漏洞無法以升級套件解決，
+只能移除套件、改用替代方案或列入例外（論文 §3.5.3）。
+
+CVSS 來源（只採 v3.1）：NVD 紀錄的 Primary v3.1 → NVD 紀錄任一 v3.1 → GHSA 紀錄 v3.1 → 缺值。
+另記錄 GHSA 的 v3.1 分數（cvss_ghsa），供 CVSS 來源敏感度分析（表 4.13g）。
 """
 import argparse
 import csv
@@ -169,37 +175,36 @@ def scores(entries, version_prefix=None, kind=None):
 def resolve_cvss(vuln, related):
     nvd = [r for r in related if str(r.get('namespace', '')).startswith('nvd')]
     nvd_cvss = [c for r in nvd for c in r.get('cvss') or []]
-    for source, vals in (('nvd-primary-v3', scores(nvd_cvss, '3', 'Primary')),
-                         ('nvd-v3', scores(nvd_cvss, '3')),
-                         ('ghsa-v3', scores(vuln.get('cvss'), '3')),
-                         ('any', scores(vuln.get('cvss')) + scores(nvd_cvss))):
+    # 只採 CVSS v3.1（門檻依據為 v3.1 規格）；v4.0、v2 分數計算方式不同，不混用
+    for source, vals in (('nvd-primary-v3.1', scores(nvd_cvss, '3.1', 'Primary')),
+                         ('nvd-v3.1', scores(nvd_cvss, '3.1')),
+                         ('ghsa-v3.1', scores(vuln.get('cvss'), '3.1'))):
         if vals:
             return max(vals), source
     return None, 'missing'
 
 
-def classify(strategy, cvss, epss, kev, epss_t, cvss_t):
-    """strategy 1＝純 CVSS、2＝雙因子（CVSS＋EPSS）、3＝三因子（KEV＋CVSS＋EPSS，即演算法 3.1）。"""
+def classify(strategy, cvss, epss, kev, epss_t, cvss_t, cvss_medium=4.0, severity=None):
+    """strategy 1＝CVSS ≥ 7、2＝再加 EPSS、3＝再加 KEV（即演算法 3.1）。
+    BLOCK 條件依 KEV → CVSS → EPSS 的順序檢查，原因記第一個成立者；都不成立時 Medium 判 WARN。
+    缺值不參與判定：CVSS（v3.1）或 EPSS 缺值時，該項條件視為不成立。severity 參數保留未用。"""
     if strategy == 3 and kev:
         return 'BLOCK', 'KEV'
-    if cvss is None:
-        return 'WARN', 'CVSS_MISSING'
-    if cvss < cvss_t:
-        return 'PASS', 'BELOW_THRESHOLD'
-    if strategy == 1:
+    if cvss is not None and cvss >= cvss_t:
         return 'BLOCK', 'CVSS'
-    if epss is None:
-        return 'WARN', 'EPSS_MISSING'
-    if epss >= epss_t:
-        return 'BLOCK', 'CVSS+EPSS'
-    return 'WARN', 'CVSS_EPSS_LOW'
+    if strategy >= 2 and epss is not None and epss >= epss_t:
+        return 'BLOCK', 'EPSS'
+    if cvss is not None and cvss >= cvss_medium:
+        return 'WARN', 'MEDIUM'
+    return 'PASS', 'CVSS_MISSING' if cvss is None else 'BELOW_THRESHOLD'
 
 
 def overall(labels):
     return max(labels, key=RANK.get) if labels else 'PASS'
 
 
-def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.1, cvss_t=9.0, exceptions_path=None, as_of=None):
+def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.088, cvss_t=7.0, exceptions_path=None, as_of=None,
+             cvss_medium=4.0):
     as_of = as_of or datetime.now(timezone.utc).date()
     feed_sha = check_sums(sums_path, [epss_path, kev_path])
     active_exc, expired_exc = load_exceptions(exceptions_path, as_of)
@@ -220,7 +225,7 @@ def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.1, cvss_t=9.0,
         vid = str(v.get('id', ''))
         cves = sorted({vid} if CVE_RE.match(vid) else {r['id'] for r in related if CVE_RE.match(str(r.get('id', '')))})
         cvss, cvss_src = resolve_cvss(v, related)
-        ghsa = scores(v.get('cvss'), '3')
+        ghsa = scores(v.get('cvss'), '3.1')
         epss_vals = [epss_map[c] for c in cves if c in epss_map]
         f = {
             'reported_id': vid,
@@ -238,9 +243,13 @@ def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.1, cvss_t=9.0,
             # Grype 內建欄位僅供交叉核對，不參與判定
             'grype_epss': (v.get('epss') or [{}])[0].get('epss'),
             'grype_kev': bool(v.get('knownExploited')),
+            # 修補版本：只記錄、不參與判定
+            'fix_state': (v.get('fix') or {}).get('state') or 'unknown',
+            'fix_versions': list((v.get('fix') or {}).get('versions') or []),
         }
         for s in (1, 2, 3):
-            f[f's{s}'], f[f's{s}_reason'] = classify(s, f['cvss'], f['epss'], f['kev'], epss_t, cvss_t)
+            f[f's{s}'], f[f's{s}_reason'] = classify(s, f['cvss'], f['epss'], f['kev'], epss_t, cvss_t,
+                                                     cvss_medium, f['severity'])
         f['decision'], f['reason'] = f['s3'], f['s3_reason']
         f['exception'] = match_exception(f, active_exc)
         findings.append(f)
@@ -250,7 +259,7 @@ def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.1, cvss_t=9.0,
     return {
         'decision': overall([f['decision'] for f in gated]),
         'strategies': {f's{s}': overall([f[f's{s}'] for f in gated]) for s in (1, 2, 3)},
-        'thresholds': {'epss': epss_t, 'cvss': cvss_t},
+        'thresholds': {'epss': epss_t, 'cvss': cvss_t, 'cvss_medium': cvss_medium},
         'total': len(findings),
         'block_ids': [label(f) for f in gated if f['decision'] == 'BLOCK'],
         'warn_ids': [label(f) for f in gated if f['decision'] == 'WARN'],
@@ -258,6 +267,10 @@ def evaluate(grype_path, epss_path, kev_path, sums_path, epss_t=0.1, cvss_t=9.0,
         'excepted_ids': [label(f) for f in findings if f['exception']],
         'exceptions': {'as_of': as_of.isoformat(), 'active': len(active_exc),
                        'expired': [f"{e['id']} {e['package']}（{e['expires']} 到期）" for e in expired_exc]},
+        'fix': {
+            'states': {s: sum(f['fix_state'] == s for f in gated) for s in sorted({f['fix_state'] for f in gated})},
+            'block_without_fix': [label(f) for f in gated if f['decision'] == 'BLOCK' and f['fix_state'] != 'fixed'],
+        },
         'data_gaps': {
             'cvss_missing': sum(f['cvss'] is None for f in findings),
             'epss_missing': sum(f['epss'] is None for f in findings),
@@ -282,19 +295,20 @@ def scenario_check(result, expect, target_cve=None, target_reason=None, target_p
     checks = {'decision': result['decision'] == expect}
     if target_cve:
         gated = [f for f in result['findings'] if not f.get('exception')]
-        hits = [f for f in gated if target_cve in f['cve_candidates']]
+        # 目標可為 CVE 或無 CVE 的 GHSA 識別碼
+        is_target = lambda f: target_cve in f['cve_candidates'] or target_cve == f['reported_id']
+        hits = [f for f in gated if is_target(f)]
         in_pkg = lambda f: target_package and f'{f["package"]}@{f["version"]}' == target_package
         causes = [f for f in gated if RANK[f['decision']] >= RANK[expect]]
         checks['target_found'] = bool(hits)
         checks['target_decision'] = any(f['decision'] == expect for f in hits)
         if target_reason:
             checks['target_reason'] = any(f['reason'] == target_reason for f in hits)
-        outside = [f['cve'] or f['reported_id'] for f in causes
-                   if target_cve not in f['cve_candidates'] and not in_pkg(f)]
+        outside = [f['cve'] or f['reported_id'] for f in causes if not is_target(f) and not in_pkg(f)]
         checks['causes_only_from_planted_package'] = not outside
         info = {'base_package_causes': outside,
                 'planted_package_other_causes': [f['cve'] or f['reported_id'] for f in causes
-                                                 if target_cve not in f['cve_candidates'] and in_pkg(f)]}
+                                                 if not is_target(f) and in_pkg(f)]}
     else:
         info = {}
     return {'ok': all(checks.values()), 'expect': expect, 'target_cve': target_cve,
@@ -308,19 +322,22 @@ def main():
     ap.add_argument('--epss', default='feeds/epss.csv.gz')
     ap.add_argument('--kev', default='feeds/kev.json')
     ap.add_argument('--sums', default='feeds/SHA256SUMS')
-    ap.add_argument('--epss-threshold', type=float, default=float(os.environ.get('EPSS_THRESHOLD', '0.1')))
-    ap.add_argument('--cvss-critical', type=float, default=float(os.environ.get('CVSS_CRITICAL', '9.0')))
+    ap.add_argument('--epss-threshold', type=float, default=float(os.environ.get('EPSS_THRESHOLD', '0.088')))
+    ap.add_argument('--cvss-threshold', type=float, default=float(os.environ.get('CVSS_THRESHOLD', '7.0')))
+    ap.add_argument('--cvss-medium', type=float, default=float(os.environ.get('CVSS_MEDIUM', '4.0')),
+                    help='Medium 下限：未被阻擋且 CVSS 達此值者判 WARN')
     ap.add_argument('--exceptions', help='例外清單 JSON（選用；指定但無法讀取或格式錯誤即 FAIL）')
     ap.add_argument('--as-of', type=date.fromisoformat, help='例外到期判斷日（預設今日 UTC；重跑分析時指定以求可重現）')
     ap.add_argument('--out', default='decision.json')
     ap.add_argument('--expect', help='情境預期判定（PASS／WARN／BLOCK）')
     ap.add_argument('--target-cve')
-    ap.add_argument('--target-reason', help='例：KEV、CVSS+EPSS、CVSS_EPSS_LOW')
+    ap.add_argument('--target-reason', help='例：KEV、CVSS、EPSS、MEDIUM、BELOW_THRESHOLD')
     ap.add_argument('--target-package', help='植入套件，例 lodash@4.17.4')
     ap.add_argument('--check-out', default='scenario-check.json')
     a = ap.parse_args()
     try:
-        result = evaluate(a.grype_json, a.epss, a.kev, a.sums, a.epss_threshold, a.cvss_critical, a.exceptions, a.as_of)
+        result = evaluate(a.grype_json, a.epss, a.kev, a.sums, a.epss_threshold, a.cvss_threshold, a.exceptions, a.as_of,
+                          a.cvss_medium)
     except InputError as e:
         result = {'decision': 'FAIL', 'reason': str(e), 'findings': []}
     json.dump(result, open(a.out, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
@@ -331,7 +348,8 @@ def main():
     gaps = result.get('data_gaps', {})
     print(f"Policy Gate: {result['decision']}  BLOCK={len(result.get('block_ids', []))} "
           f"WARN={len(result.get('warn_ids', []))} KEV={len(result.get('kev_ids', []))} "
-          f"EXCEPTED={len(result.get('excepted_ids', []))} gaps={gaps}"
+          f"EXCEPTED={len(result.get('excepted_ids', []))} "
+          f"BLOCK_NO_FIX={len((result.get('fix') or {}).get('block_without_fix', []))} gaps={gaps}"
           + (f"  reason={result['reason']}" if result['decision'] == 'FAIL' else ''), file=sys.stderr)
     print(result['decision'])
 
